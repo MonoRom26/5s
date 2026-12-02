@@ -785,7 +785,7 @@ static const void *kCachedIconViewsKey = &kCachedIconViewsKey;
 
     if (![self rr_isPageVisible]) return;
 
-    NSTimer *idleTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+    NSTimer *idleTimer = [NSTimer scheduledTimerWithTimeInterval:0.0
                                                           target:self
                                                         selector:@selector(rr_startAutoSpin)
                                                         userInfo:nil
@@ -800,7 +800,7 @@ static const void *kCachedIconViewsKey = &kCachedIconViewsKey;
     if (![self rr_isPageVisible]) return;
 
     [self rr_setAutoSpinning:YES];
-    [self rr_setVelocity:2.90];
+    [self rr_setVelocity:2.00];
     [self rr_ensureDisplayLinkRunning];
 }
 

@@ -12,7 +12,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = RadialRingLegacy
 
 RadialRingLegacy_FILES = Tweak.xm
-RadialRingLegacy_CFLAGS = -fobjc-arc -fno-modules -fno-exceptions -Wno-deprecated-declarations -Wno-deprecated-module-dot-map
+RadialRingLegacy_CFLAGS = -fobjc-arc -fno-modules -fno-exceptions -Wno-deprecated-declarations -Wno-deprecated-module-dot-map -Wno-unguarded-availability-new
 RadialRingLegacy_FRAMEWORKS = UIKit QuartzCore CoreGraphics Foundation
 RadialRingLegacy_LIBRARIES = objc
 

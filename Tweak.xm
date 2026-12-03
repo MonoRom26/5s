@@ -5,12 +5,12 @@
 @interface SBIconView : UIView
 @end
 
+@interface SBIconScrollView : UIScrollView
+@end
+
 @interface SBIconListView : UIView
 - (NSArray *)icons;
 - (SBIconView *)viewForIcon:(id)icon;
-@end
-
-@interface SBIconScrollView : UIScrollView
 @end
 
 @interface UISegmentedControl (LegacyCompat)
@@ -39,18 +39,19 @@ static const void *kWatchStartTimeKey = &kWatchStartTimeKey;
 static const void *kWatchAccumulatedKey = &kWatchAccumulatedKey;
 static const void *kAutoSpinTimerKey = &kAutoSpinTimerKey;
 static const void *kAutoSpinningKey = &kAutoSpinningKey;
-static const void *kNeonRainbowSegmentsKey = &kNeonRainbowSegmentsKey;
-static const void *kNeonRainbowGlowsKey = &kNeonRainbowGlowsKey;
-static const void *kNeonHueOffsetKey = &kNeonHueOffsetKey;
+static const void *kNeonGradLayerKey = &kNeonGradLayerKey;
+static const void *kNeonBloomGradKey = &kNeonBloomGradKey;
+static const void *kNeonHueKey = &kNeonHueKey;
 static const void *kNeonDisplayLinkKey = &kNeonDisplayLinkKey;
 static const void *kNeonLastTimestampKey = &kNeonLastTimestampKey;
 static const void *kCachedIconViewsKey = &kCachedIconViewsKey;
-static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
+static const void *kLayoutScheduledKey = &kLayoutScheduledKey;
 
-#define kRainbowSegmentCount 12
+static BOOL gScrollHookReentryGuard = NO;
+static BOOL gBatteryMonitoringEnabled = NO;
 
 @interface SBIconListView (RadialWheel) <UIGestureRecognizerDelegate>
-- (BOOL)rr_isDock;
+- (BOOL)rr_isExcludedIconList;
 - (BOOL)rr_isPageVisible;
 - (CGFloat)rr_angle;
 - (void)rr_setAngle:(CGFloat)angle;
@@ -59,16 +60,17 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 - (BOOL)rr_isAutoSpinning;
 - (void)rr_setAutoSpinning:(BOOL)spinning;
 - (void)rr_refreshIconViewsCache;
+- (void)rr_scheduleInitialLayouts;
 - (void)rr_layoutRadialIcons;
 - (void)rr_setupWheelIfNeeded;
 - (void)rr_setupCenterCardIfNeeded;
-- (void)rr_setupNeonBorderOnView:(UIView *)card;
+- (void)rr_setupSmoothNeonBorderOnView:(UIView *)card;
 - (void)rr_startNeonLoopIfNeeded;
 - (void)rr_stopNeonLoop;
 - (void)rr_stepNeonAt60FPS:(CADisplayLink *)link;
 - (void)rr_modeChanged:(UISegmentedControl *)sender;
 - (void)rr_updateClockText;
-- (void)rr_updateBatteryStatus;
+- (void)rr_updateBatteryText;
 - (void)rr_toggleStopwatch;
 - (void)rr_resetStopwatch;
 - (void)rr_updateStopwatchDisplay:(CADisplayLink *)link;
@@ -76,9 +78,10 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 - (void)rr_scheduleAutoSpinAfterDelay;
 - (void)rr_startAutoSpin;
 - (void)rr_ensureDisplayLinkRunning;
+- (void)rr_onPageBecameVisible;
+- (void)rr_onPageBecameHidden;
 - (void)rr_handlePan:(UIPanGestureRecognizer *)gesture;
 - (void)rr_stepAnimation:(CADisplayLink *)link;
-- (void)rr_onVisibilityChanged;
 - (UIScrollView *)rr_parentScrollView;
 @end
 
@@ -86,43 +89,48 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 
 - (void)layoutIconsNow {
     %orig;
-    if ([self rr_isDock]) return;
+    if ([self rr_isExcludedIconList]) return;
     [self rr_refreshIconViewsCache];
     [self rr_setupWheelIfNeeded];
     [self rr_setupCenterCardIfNeeded];
     [self rr_layoutRadialIcons];
+    [self rr_scheduleInitialLayouts];
 }
 
 - (void)layoutIconsIfNeeded:(double)arg1 animationType:(long long)arg2 options:(unsigned long long)arg3 {
     %orig;
-    if ([self rr_isDock]) return;
+    if ([self rr_isExcludedIconList]) return;
     [self rr_refreshIconViewsCache];
     [self rr_setupWheelIfNeeded];
     [self rr_setupCenterCardIfNeeded];
     [self rr_layoutRadialIcons];
+    [self rr_scheduleInitialLayouts];
 }
 
 - (void)layoutIconsIfNeeded:(double)arg1 domino:(BOOL)arg2 {
     %orig;
-    if ([self rr_isDock]) return;
+    if ([self rr_isExcludedIconList]) return;
     [self rr_refreshIconViewsCache];
     [self rr_setupWheelIfNeeded];
     [self rr_setupCenterCardIfNeeded];
     [self rr_layoutRadialIcons];
+    [self rr_scheduleInitialLayouts];
 }
 
+// iOS 13 - 14.3 layout hooks
 - (void)layoutIconsIfNeeded {
     %orig;
-    if ([self rr_isDock]) return;
+    if ([self rr_isExcludedIconList]) return;
     [self rr_refreshIconViewsCache];
     [self rr_setupWheelIfNeeded];
     [self rr_setupCenterCardIfNeeded];
     [self rr_layoutRadialIcons];
+    [self rr_scheduleInitialLayouts];
 }
 
 - (void)layoutSubviews {
     %orig;
-    if ([self rr_isDock]) return;
+    if ([self rr_isExcludedIconList]) return;
     [self rr_refreshIconViewsCache];
     [self rr_setupWheelIfNeeded];
     [self rr_setupCenterCardIfNeeded];
@@ -131,29 +139,23 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 
 - (void)didMoveToWindow {
     %orig;
-    if ([self rr_isDock]) return;
-
-    if (!self.window) {
-        [self rr_stopAllSpinning];
-        [self rr_stopNeonLoop];
-        NSTimer *clockTimer = objc_getAssociatedObject(self, kClockTimerKey);
-        if (clockTimer) {
-            [clockTimer invalidate];
-            objc_setAssociatedObject(self, kClockTimerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        [[NSNotificationCenter defaultCenter] removeObserver:self name:UIDeviceBatteryLevelDidChangeNotification object:nil];
-        [[NSNotificationCenter defaultCenter] removeObserver:self name:UIDeviceBatteryStateDidChangeNotification object:nil];
-    } else {
+    if ([self rr_isExcludedIconList]) return;
+    if (self.window) {
         [self rr_refreshIconViewsCache];
         [self rr_setupWheelIfNeeded];
         [self rr_setupCenterCardIfNeeded];
         [self rr_layoutRadialIcons];
-        [self rr_onVisibilityChanged];
+        [self rr_scheduleInitialLayouts];
+        if ([self rr_isPageVisible]) {
+            [self rr_onPageBecameVisible];
+        }
+    } else {
+        [self rr_onPageBecameHidden];
     }
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
-    if (![self rr_isDock] && [self rr_isPageVisible]) {
+    if (![self rr_isExcludedIconList] && [self rr_isPageVisible]) {
         [self rr_stopAllSpinning];
     }
     %orig;
@@ -161,14 +163,14 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
     %orig;
-    if (![self rr_isDock] && [self rr_isPageVisible]) {
+    if (![self rr_isExcludedIconList] && [self rr_isPageVisible]) {
         [self rr_scheduleAutoSpinAfterDelay];
     }
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
     %orig;
-    if (![self rr_isDock] && [self rr_isPageVisible]) {
+    if (![self rr_isExcludedIconList] && [self rr_isPageVisible]) {
         [self rr_scheduleAutoSpinAfterDelay];
     }
 }
@@ -195,15 +197,52 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 }
 
 %new
-- (BOOL)rr_isDock {
-    Class dockClass = objc_getClass("SBDockIconListView");
-    if (dockClass && [self isKindOfClass:dockClass]) return YES;
+- (BOOL)rr_isExcludedIconList {
+    NSString *clsName = NSStringFromClass([self class]);
 
-    Class floatingDockClass = objc_getClass("SBFloatingDockIconListView");
-    if (floatingDockClass && [self isKindOfClass:floatingDockClass]) return YES;
+    // 1. Exclude all Docks (iOS 6-14)
+    if ([clsName rangeOfString:@"Dock"].location != NSNotFound) {
+        return YES;
+    }
 
-    if ([NSStringFromClass([self class]) rangeOfString:@"Dock"].location != NSNotFound) return YES;
-    if (self.bounds.size.height > 0 && self.bounds.size.height < 145.0) return YES;
+    // 2. Exclude Folders & App Library pods/containers (iOS 6-14.3)
+    if ([clsName rangeOfString:@"Folder"].location != NSNotFound ||
+        [clsName rangeOfString:@"Library"].location != NSNotFound ||
+        [clsName rangeOfString:@"Pod"].location != NSNotFound ||
+        [clsName rangeOfString:@"Category"].location != NSNotFound ||
+        [clsName rangeOfString:@"Modal"].location != NSNotFound ||
+        [clsName rangeOfString:@"Widget"].location != NSNotFound ||
+        [clsName rangeOfString:@"Today"].location != NSNotFound ||
+        [clsName rangeOfString:@"Search"].location != NSNotFound) {
+        return YES;
+    }
+
+    // 3. Walk superview hierarchy to skip App Library, Folders, Widgets, and Dock containers
+    UIView *parent = self.superview;
+    while (parent) {
+        NSString *pName = NSStringFromClass([parent class]);
+        if ([pName rangeOfString:@"Dock"].location != NSNotFound ||
+            [pName rangeOfString:@"Folder"].location != NSNotFound ||
+            [pName rangeOfString:@"Library"].location != NSNotFound ||
+            [pName rangeOfString:@"Pod"].location != NSNotFound ||
+            [pName rangeOfString:@"Category"].location != NSNotFound ||
+            [pName rangeOfString:@"Today"].location != NSNotFound ||
+            [pName rangeOfString:@"Widget"].location != NSNotFound ||
+            [pName rangeOfString:@"Search"].location != NSNotFound) {
+            return YES;
+        }
+        // Only root Home Screen pages sit directly inside SBIconScrollView
+        if ([parent isKindOfClass:objc_getClass("SBIconScrollView")]) {
+            break;
+        }
+        parent = parent.superview;
+    }
+
+    // 4. Exclude compact views (docks, small folder grids, library pods < 260pt tall)
+    if (self.bounds.size.height > 0 && self.bounds.size.height < 260.0) {
+        return YES;
+    }
+
     return NO;
 }
 
@@ -216,30 +255,10 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
     CGRect pageFrameInScroll = [self convertRect:self.bounds toView:scrollView];
     CGRect visibleBounds = scrollView.bounds;
     CGRect intersection = CGRectIntersection(pageFrameInScroll, visibleBounds);
-    if (CGRectIsNull(intersection) || intersection.size.width < (self.bounds.size.width * 0.35)) {
+    if (CGRectIsNull(intersection) || intersection.size.width < (self.bounds.size.width * 0.25)) {
         return NO;
     }
     return YES;
-}
-
-%new
-- (void)rr_onVisibilityChanged {
-    if ([self rr_isDock]) return;
-
-    if ([self rr_isPageVisible]) {
-        [self rr_refreshIconViewsCache];
-        [self rr_layoutRadialIcons];
-        [self rr_updateClockText];
-        [self rr_updateBatteryStatus];
-        [self rr_startNeonLoopIfNeeded];
-
-        if (![self rr_isAutoSpinning] && fabs([self rr_velocity]) < 0.05) {
-            [self rr_scheduleAutoSpinAfterDelay];
-        }
-    } else {
-        [self rr_stopAllSpinning];
-        [self rr_stopNeonLoop];
-    }
 }
 
 %new
@@ -290,16 +309,61 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 %new
 - (void)rr_refreshIconViewsCache {
     Class iconViewClass = objc_getClass("SBIconView");
-    if (!iconViewClass) return;
-
-    NSArray *subviewsSnapshot = [self.subviews copy];
-    NSMutableArray *iconViews = [NSMutableArray arrayWithCapacity:subviewsSnapshot.count];
-    for (UIView *subview in subviewsSnapshot) {
+    NSMutableArray *iconViews = [NSMutableArray arrayWithCapacity:self.subviews.count];
+    for (UIView *subview in self.subviews) {
         if ([subview isKindOfClass:iconViewClass] && !subview.hidden) {
+            // Rasterize icon view layer once on GPU for lag-free 60fps rotation
+            if (!subview.layer.shouldRasterize) {
+                subview.layer.shouldRasterize = YES;
+                subview.layer.rasterizationScale = [UIScreen mainScreen].scale;
+            }
             [iconViews addObject:subview];
         }
     }
     objc_setAssociatedObject(self, kCachedIconViewsKey, iconViews, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+%new
+- (void)rr_scheduleInitialLayouts {
+    if ([objc_getAssociatedObject(self, kLayoutScheduledKey) boolValue]) return;
+    objc_setAssociatedObject(self, kLayoutScheduledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    __weak SBIconListView *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SBIconListView *strongSelf = weakSelf;
+        if (!strongSelf || [strongSelf rr_isExcludedIconList]) return;
+        [strongSelf rr_refreshIconViewsCache];
+        [strongSelf rr_layoutRadialIcons];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SBIconListView *strongSelf = weakSelf;
+        if (!strongSelf || [strongSelf rr_isExcludedIconList]) return;
+        [strongSelf rr_refreshIconViewsCache];
+        [strongSelf rr_layoutRadialIcons];
+        if ([strongSelf rr_isPageVisible]) {
+            [strongSelf rr_onPageBecameVisible];
+        }
+    });
+}
+
+%new
+- (void)rr_onPageBecameVisible {
+    [self rr_refreshIconViewsCache];
+    [self rr_layoutRadialIcons];
+    [self rr_startNeonLoopIfNeeded];
+    [self rr_updateBatteryText];
+
+    CADisplayLink *spinLink = objc_getAssociatedObject(self, kDisplayLinkKey);
+    NSTimer *idleTimer = objc_getAssociatedObject(self, kAutoSpinTimerKey);
+    if (!spinLink && !idleTimer) {
+        [self rr_scheduleAutoSpinAfterDelay];
+    }
+}
+
+%new
+- (void)rr_onPageBecameHidden {
+    [self rr_stopAllSpinning];
+    [self rr_stopNeonLoop];
 }
 
 %new
@@ -313,7 +377,9 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
     pan.delegate = self;
     [self addGestureRecognizer:pan];
 
-    [self rr_scheduleAutoSpinAfterDelay];
+    if ([self rr_isPageVisible]) {
+        [self rr_scheduleAutoSpinAfterDelay];
+    }
 }
 
 %new
@@ -331,7 +397,7 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
     CGFloat dist = hypot(dx, dy);
     CGFloat ringRadius = MIN(self.bounds.size.width, self.bounds.size.height) * 0.42;
 
-    if (dist > (ringRadius * 0.48)) {
+    if (dist > (ringRadius * 0.52)) {
         return YES;
     }
 
@@ -351,21 +417,26 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 - (void)rr_setupCenterCardIfNeeded {
     UIView *card = objc_getAssociatedObject(self, kClockViewKey);
     if (!card) {
+        if (!gBatteryMonitoringEnabled) {
+            [UIDevice currentDevice].batteryMonitoringEnabled = YES;
+            gBatteryMonitoringEnabled = YES;
+        }
+
         CGFloat cardW = 168.0;
-        CGFloat cardH = 136.0;
+        CGFloat cardH = 142.0;
         card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, cardW, cardH)];
-        card.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.82];
-        card.layer.cornerRadius = 18.0;
+        card.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.84];
+        card.layer.cornerRadius = 20.0;
         card.clipsToBounds = NO;
         card.userInteractionEnabled = YES;
 
-        [self rr_setupNeonBorderOnView:card];
+        [self rr_setupSmoothNeonBorderOnView:card];
 
         UISegmentedControl *modeControl = [[UISegmentedControl alloc] initWithItems:@[@"Clock", @"Watch"]];
-        modeControl.frame = CGRectMake(12, 8, cardW - 24, 24);
+        modeControl.frame = CGRectMake(12, 9, cardW - 24, 24);
         modeControl.selectedSegmentIndex = 0;
         if ([modeControl respondsToSelector:@selector(setSelectedSegmentTintColor:)]) {
-            [modeControl setSelectedSegmentTintColor:[UIColor colorWithRed:0.0 green:0.88 blue:1.0 alpha:0.9]];
+            [modeControl setSelectedSegmentTintColor:[UIColor colorWithRed:0.0 green:0.88 blue:1.0 alpha:0.92]];
         } else if ([modeControl respondsToSelector:@selector(setTintColor:)]) {
             modeControl.tintColor = [UIColor colorWithRed:0.0 green:0.88 blue:1.0 alpha:1.0];
         }
@@ -378,43 +449,37 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
         [modeControl addTarget:self action:@selector(rr_modeChanged:) forControlEvents:UIControlEventValueChanged];
         [card addSubview:modeControl];
 
-        // Clock View Page (Time + Date + Live Battery)
-        UIView *clockPage = [[UIView alloc] initWithFrame:CGRectMake(0, 34, cardW, cardH - 34)];
+        UIView *clockPage = [[UIView alloc] initWithFrame:CGRectMake(0, 36, cardW, cardH - 36)];
         clockPage.backgroundColor = [UIColor clearColor];
 
-        UILabel *timeLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 2, cardW - 8, 42)];
+        UILabel *timeLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 4, cardW - 8, 44)];
         timeLabel.backgroundColor = [UIColor clearColor];
         timeLabel.textColor = [UIColor whiteColor];
         timeLabel.textAlignment = NSTextAlignmentCenter;
-        timeLabel.font = [UIFont fontWithName:@"HelveticaNeue-Light" size:35.0] ?: [UIFont systemFontOfSize:35.0];
-        timeLabel.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.7];
-        timeLabel.shadowOffset = CGSizeMake(0, 1);
+        timeLabel.font = [UIFont fontWithName:@"HelveticaNeue-Light" size:37.0] ?: [UIFont systemFontOfSize:37.0];
 
-        UILabel *dateLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 45, cardW - 8, 20)];
+        UILabel *dateLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 50, cardW - 8, 20)];
         dateLabel.backgroundColor = [UIColor clearColor];
-        dateLabel.textColor = [UIColor colorWithRed:0.75 green:0.95 blue:1.0 alpha:0.95];
+        dateLabel.textColor = [UIColor colorWithWhite:0.88 alpha:0.95];
         dateLabel.textAlignment = NSTextAlignmentCenter;
         dateLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:13.0] ?: [UIFont boldSystemFontOfSize:13.0];
 
-        UILabel *batteryLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 68, cardW - 8, 22)];
+        UILabel *batteryLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 74, cardW - 8, 22)];
         batteryLabel.backgroundColor = [UIColor clearColor];
-        batteryLabel.textColor = [UIColor colorWithRed:1.0 green:0.24 blue:0.24 alpha:1.0];
+        batteryLabel.textColor = [UIColor colorWithRed:0.20 green:0.95 blue:0.42 alpha:1.0];
         batteryLabel.textAlignment = NSTextAlignmentCenter;
-        batteryLabel.font = [UIFont boldSystemFontOfSize:13.0];
-        batteryLabel.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.75];
-        batteryLabel.shadowOffset = CGSizeMake(0, 1);
+        batteryLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:13.5] ?: [UIFont boldSystemFontOfSize:13.5];
 
         [clockPage addSubview:timeLabel];
         [clockPage addSubview:dateLabel];
         [clockPage addSubview:batteryLabel];
         [card addSubview:clockPage];
 
-        // Stopwatch ("Watch") View Page
-        UIView *watchPage = [[UIView alloc] initWithFrame:CGRectMake(0, 34, cardW, cardH - 34)];
+        UIView *watchPage = [[UIView alloc] initWithFrame:CGRectMake(0, 36, cardW, cardH - 36)];
         watchPage.backgroundColor = [UIColor clearColor];
         watchPage.hidden = YES;
 
-        UILabel *watchLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 6, cardW - 8, 42)];
+        UILabel *watchLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 10, cardW - 8, 42)];
         watchLabel.backgroundColor = [UIColor clearColor];
         watchLabel.textColor = [UIColor whiteColor];
         watchLabel.textAlignment = NSTextAlignmentCenter;
@@ -423,7 +488,7 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
         watchLabel.adjustsFontSizeToFitWidth = YES;
 
         UIButton *startStopBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        startStopBtn.frame = CGRectMake(12, 56, 66, 28);
+        startStopBtn.frame = CGRectMake(12, 60, 66, 30);
         startStopBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.72 blue:0.32 alpha:0.95];
         startStopBtn.layer.cornerRadius = 8.0;
         startStopBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
@@ -432,7 +497,7 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
         [startStopBtn addTarget:self action:@selector(rr_toggleStopwatch) forControlEvents:UIControlEventTouchUpInside];
 
         UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        resetBtn.frame = CGRectMake(cardW - 78, 56, 66, 28);
+        resetBtn.frame = CGRectMake(cardW - 78, 60, 66, 30);
         resetBtn.backgroundColor = [UIColor colorWithWhite:0.32 alpha:0.92];
         resetBtn.layer.cornerRadius = 8.0;
         resetBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
@@ -458,22 +523,18 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
         objc_setAssociatedObject(self, kStartStopBtnKey, startStopBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(self, kResetBtnKey, resetBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-        [UIDevice currentDevice].batteryMonitoringEnabled = YES;
+        [self rr_updateClockText];
+        [self rr_updateBatteryText];
+
         [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(rr_updateBatteryStatus)
+                                                 selector:@selector(rr_updateBatteryText)
                                                      name:UIDeviceBatteryLevelDidChangeNotification
                                                    object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(rr_updateBatteryStatus)
+                                                 selector:@selector(rr_updateBatteryText)
                                                      name:UIDeviceBatteryStateDidChangeNotification
                                                    object:nil];
 
-        [self rr_updateClockText];
-        [self rr_updateBatteryStatus];
-    }
-
-    NSTimer *existingTimer = objc_getAssociatedObject(self, kClockTimerKey);
-    if (!existingTimer && self.window) {
         NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:1.0
                                                           target:self
                                                         selector:@selector(rr_updateClockText)
@@ -496,72 +557,79 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 }
 
 %new
-- (void)rr_setupNeonBorderOnView:(UIView *)card {
-    UIBezierPath *loopPath = [UIBezierPath bezierPathWithRoundedRect:card.bounds cornerRadius:18.0];
+- (void)rr_setupSmoothNeonBorderOnView:(UIView *)card {
+    CGFloat w = card.bounds.size.width;
+    CGFloat h = card.bounds.size.height;
+    CGFloat r = 20.0;
 
-    NSDictionary *noAnimActions = @{
-        @"strokeColor": [NSNull null],
+    // Smooth diagonal rainbow gradient (0,0 -> 1,1) masked to rounded border ring
+    // Works identically across iOS 6.1.3 through 14.3 with zero segments or seams
+    NSArray *initialColors = @[
+        (id)[UIColor colorWithHue:0.52 saturation:0.95 brightness:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithHue:0.78 saturation:0.95 brightness:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithHue:0.95 saturation:0.95 brightness:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithHue:0.14 saturation:0.95 brightness:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithHue:0.36 saturation:0.95 brightness:1.0 alpha:1.0].CGColor
+    ];
+
+    NSDictionary *noAnim = @{
+        @"colors": [NSNull null],
         @"shadowColor": [NSNull null]
     };
 
-    NSMutableArray *glowLayers = [NSMutableArray arrayWithCapacity:kRainbowSegmentCount];
-    NSMutableArray *coreLayers = [NSMutableArray arrayWithCapacity:kRainbowSegmentCount];
+    // Outer soft glow halo container
+    UIView *bloomContainer = [[UIView alloc] initWithFrame:CGRectInset(card.bounds, -4.0, -4.0)];
+    bloomContainer.backgroundColor = [UIColor clearColor];
+    bloomContainer.userInteractionEnabled = NO;
+    bloomContainer.layer.shadowColor = [UIColor colorWithHue:0.52 saturation:1.0 brightness:1.0 alpha:1.0].CGColor;
+    bloomContainer.layer.shadowRadius = 10.0;
+    bloomContainer.layer.shadowOpacity = 0.90;
+    bloomContainer.layer.shadowOffset = CGSizeZero;
+    bloomContainer.layer.actions = noAnim;
+    [card insertSubview:bloomContainer atIndex:0];
 
-    CGFloat step = 1.0 / (CGFloat)kRainbowSegmentCount;
-    // Slight overlap (1.15x) so all 12 rainbow segments blend seamlessly around all 4 corners
-    CGFloat span = step * 1.15;
+    CAGradientLayer *bloomGrad = [CAGradientLayer layer];
+    bloomGrad.frame = bloomContainer.bounds;
+    bloomGrad.startPoint = CGPointMake(0.0, 0.0);
+    bloomGrad.endPoint = CGPointMake(1.0, 1.0);
+    bloomGrad.colors = initialColors;
+    bloomGrad.actions = noAnim;
 
-    for (NSInteger i = 0; i < kRainbowSegmentCount; i++) {
-        CGFloat start = i * step;
-        CGFloat end = start + span;
-        if (end > 1.0) end = 1.0;
+    CAShapeLayer *bloomMask = [CAShapeLayer layer];
+    bloomMask.frame = bloomContainer.bounds;
+    bloomMask.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(bloomContainer.bounds, 4.0, 4.0) cornerRadius:r].CGPath;
+    bloomMask.fillColor = [UIColor clearColor].CGColor;
+    bloomMask.strokeColor = [UIColor whiteColor].CGColor;
+    bloomMask.lineWidth = 6.0;
+    bloomGrad.mask = bloomMask;
+    [bloomContainer.layer addSublayer:bloomGrad];
 
-        CGFloat hue = (CGFloat)i / (CGFloat)kRainbowSegmentCount;
-        UIColor *segColor = [UIColor colorWithHue:hue saturation:1.0 brightness:1.0 alpha:1.0];
+    // Crisp inner multi-color RGB ring
+    CAGradientLayer *crispGrad = [CAGradientLayer layer];
+    crispGrad.frame = card.bounds;
+    crispGrad.startPoint = CGPointMake(0.0, 0.0);
+    crispGrad.endPoint = CGPointMake(1.0, 1.0);
+    crispGrad.colors = initialColors;
+    crispGrad.actions = noAnim;
 
-        // Outer neon bloom segment
-        CAShapeLayer *glowSeg = [CAShapeLayer layer];
-        glowSeg.frame = card.bounds;
-        glowSeg.path = loopPath.CGPath;
-        glowSeg.fillColor = [UIColor clearColor].CGColor;
-        glowSeg.strokeColor = [segColor colorWithAlphaComponent:0.65].CGColor;
-        glowSeg.lineWidth = 6.5;
-        glowSeg.lineCap = kCALineCapRound;
-        glowSeg.strokeStart = start;
-        glowSeg.strokeEnd = end;
-        glowSeg.shadowColor = segColor.CGColor;
-        glowSeg.shadowRadius = 9.0;
-        glowSeg.shadowOpacity = 1.0;
-        glowSeg.shadowOffset = CGSizeZero;
-        glowSeg.actions = noAnimActions;
-        [card.layer addSublayer:glowSeg];
-        [glowLayers addObject:glowSeg];
+    CAShapeLayer *crispMask = [CAShapeLayer layer];
+    crispMask.frame = card.bounds;
+    crispMask.path = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, w, h) cornerRadius:r].CGPath;
+    crispMask.fillColor = [UIColor clearColor].CGColor;
+    crispMask.strokeColor = [UIColor whiteColor].CGColor;
+    crispMask.lineWidth = 2.6;
+    crispGrad.mask = crispMask;
+    [card.layer addSublayer:crispGrad];
 
-        // Crisp bright rainbow tube core segment
-        CAShapeLayer *coreSeg = [CAShapeLayer layer];
-        coreSeg.frame = card.bounds;
-        coreSeg.path = loopPath.CGPath;
-        coreSeg.fillColor = [UIColor clearColor].CGColor;
-        coreSeg.strokeColor = segColor.CGColor;
-        coreSeg.lineWidth = 2.6;
-        coreSeg.lineCap = kCALineCapRound;
-        coreSeg.strokeStart = start;
-        coreSeg.strokeEnd = end;
-        coreSeg.actions = noAnimActions;
-        [card.layer addSublayer:coreSeg];
-        [coreLayers addObject:coreSeg];
-    }
-
-    objc_setAssociatedObject(self, kNeonRainbowGlowsKey, glowLayers, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(self, kNeonRainbowSegmentsKey, coreLayers, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(self, kNeonHueOffsetKey, @(0.0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, kNeonGradLayerKey, crispGrad, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, kNeonBloomGradKey, bloomGrad, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, kNeonHueKey, @(0.52), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     [self rr_startNeonLoopIfNeeded];
 }
 
 %new
 - (void)rr_startNeonLoopIfNeeded {
-    if (!self.window) return;
     CADisplayLink *existing = objc_getAssociatedObject(self, kNeonDisplayLinkKey);
     if (existing) return;
 
@@ -582,14 +650,14 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 
 %new
 - (void)rr_stepNeonAt60FPS:(CADisplayLink *)link {
-    if (!self.window || ![self rr_isPageVisible]) {
+    if (![self rr_isPageVisible]) {
         [self rr_stopNeonLoop];
         return;
     }
 
-    NSArray *glowLayers = objc_getAssociatedObject(self, kNeonRainbowGlowsKey);
-    NSArray *coreLayers = objc_getAssociatedObject(self, kNeonRainbowSegmentsKey);
-    if (!glowLayers || !coreLayers || coreLayers.count < kRainbowSegmentCount) return;
+    CAGradientLayer *crispGrad = objc_getAssociatedObject(self, kNeonGradLayerKey);
+    CAGradientLayer *bloomGrad = objc_getAssociatedObject(self, kNeonBloomGradKey);
+    if (!crispGrad || !bloomGrad) return;
 
     CFTimeInterval now = link.timestamp;
     CFTimeInterval last = [objc_getAssociatedObject(self, kNeonLastTimestampKey) doubleValue];
@@ -598,25 +666,31 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
     objc_setAssociatedObject(self, kNeonLastTimestampKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     CGFloat spinSpeed = fabs([self rr_velocity]);
-    CGFloat speedBoost = 1.0 + MIN(3.0, spinSpeed * 0.35);
+    CGFloat speedBoost = 1.0 + MIN(2.5, spinSpeed * 0.25);
 
-    CGFloat hueOffset = [objc_getAssociatedObject(self, kNeonHueOffsetKey) doubleValue];
-    hueOffset += (0.28 * speedBoost) * dt;
-    while (hueOffset >= 1.0) hueOffset -= 1.0;
-    objc_setAssociatedObject(self, kNeonHueOffsetKey, @(hueOffset), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CGFloat baseHue = [objc_getAssociatedObject(self, kNeonHueKey) doubleValue];
+    baseHue += (0.16 * speedBoost) * dt;
+    while (baseHue >= 1.0) baseHue -= 1.0;
+    objc_setAssociatedObject(self, kNeonHueKey, @(baseHue), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    for (NSInteger i = 0; i < kRainbowSegmentCount; i++) {
-        CGFloat segHue = ((CGFloat)i / (CGFloat)kRainbowSegmentCount) - hueOffset;
-        while (segHue < 0.0) segHue += 1.0;
-        while (segHue >= 1.0) segHue -= 1.0;
+    CGFloat h0 = baseHue;
+    CGFloat h1 = fmod(baseHue + 0.20, 1.0);
+    CGFloat h2 = fmod(baseHue + 0.40, 1.0);
+    CGFloat h3 = fmod(baseHue + 0.60, 1.0);
+    CGFloat h4 = fmod(baseHue + 0.80, 1.0);
 
-        UIColor *segColor = [UIColor colorWithHue:segHue saturation:1.0 brightness:1.0 alpha:1.0];
-        CAShapeLayer *glowSeg = glowLayers[i];
-        CAShapeLayer *coreSeg = coreLayers[i];
+    NSArray *colors = @[
+        (id)[UIColor colorWithHue:h0 saturation:0.95 brightness:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithHue:h1 saturation:0.95 brightness:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithHue:h2 saturation:0.95 brightness:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithHue:h3 saturation:0.95 brightness:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithHue:h4 saturation:0.95 brightness:1.0 alpha:1.0].CGColor
+    ];
 
-        glowSeg.strokeColor = [segColor colorWithAlphaComponent:0.65].CGColor;
-        glowSeg.shadowColor = segColor.CGColor;
-        coreSeg.strokeColor = segColor.CGColor;
+    crispGrad.colors = colors;
+    bloomGrad.colors = colors;
+    if (bloomGrad.superlayer) {
+        bloomGrad.superlayer.shadowColor = [UIColor colorWithHue:h1 saturation:1.0 brightness:1.0 alpha:1.0].CGColor;
     }
 }
 
@@ -661,28 +735,30 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 
     timeLabel.text = [timeFormatter stringFromDate:now];
     dateLabel.text = [dateFormatter stringFromDate:now];
-    [self rr_updateBatteryStatus];
+    [self rr_updateBatteryText];
 }
 
 %new
-- (void)rr_updateBatteryStatus {
+- (void)rr_updateBatteryText {
     UILabel *batteryLabel = objc_getAssociatedObject(self, kBatteryLabelKey);
     if (!batteryLabel) return;
 
     UIDevice *device = [UIDevice currentDevice];
-    device.batteryMonitoringEnabled = YES;
+    if (!device.batteryMonitoringEnabled) {
+        device.batteryMonitoringEnabled = YES;
+    }
 
     float level = device.batteryLevel;
-    NSInteger percent = (level >= 0.0f) ? (NSInteger)roundf(level * 100.0f) : 100;
+    NSInteger pct = (level < 0.0f) ? 100 : (NSInteger)roundf(level * 100.0f);
     UIDeviceBatteryState state = device.batteryState;
     BOOL isCharging = (state == UIDeviceBatteryStateCharging || state == UIDeviceBatteryStateFull);
 
     if (isCharging) {
         batteryLabel.textColor = [UIColor colorWithRed:0.20 green:0.95 blue:0.42 alpha:1.0];
-        batteryLabel.text = [NSString stringWithFormat:@"\u26A1 %ld%%", (long)percent];
+        batteryLabel.text = [NSString stringWithFormat:@"⚡ %ld%%", (long)pct];
     } else {
-        batteryLabel.textColor = [UIColor colorWithRed:1.0 green:0.24 blue:0.24 alpha:1.0];
-        batteryLabel.text = [NSString stringWithFormat:@"%ld%%", (long)percent];
+        batteryLabel.textColor = [UIColor colorWithRed:1.0 green:0.28 blue:0.28 alpha:1.0];
+        batteryLabel.text = [NSString stringWithFormat:@"%ld%%", (long)pct];
     }
 }
 
@@ -744,12 +820,6 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 
 %new
 - (void)rr_updateStopwatchDisplay:(CADisplayLink *)link {
-    if (!self.window) {
-        [link invalidate];
-        objc_setAssociatedObject(self, kWatchDisplayLinkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return;
-    }
-
     UILabel *watchLabel = objc_getAssociatedObject(self, kWatchLabelKey);
     if (!watchLabel) return;
 
@@ -790,7 +860,7 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
         [existing invalidate];
     }
 
-    if (!self.window || ![self rr_isPageVisible]) return;
+    if (![self rr_isPageVisible]) return;
 
     NSTimer *idleTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                           target:self
@@ -804,7 +874,7 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 %new
 - (void)rr_startAutoSpin {
     objc_setAssociatedObject(self, kAutoSpinTimerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!self.window || ![self rr_isPageVisible]) return;
+    if (![self rr_isPageVisible]) return;
 
     [self rr_setAutoSpinning:YES];
     [self rr_setVelocity:2.00];
@@ -813,7 +883,6 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 
 %new
 - (void)rr_ensureDisplayLinkRunning {
-    if (!self.window) return;
     CADisplayLink *existingLink = objc_getAssociatedObject(self, kDisplayLinkKey);
     if (!existingLink) {
         objc_setAssociatedObject(self, kLastTimestampKey, @(CACurrentMediaTime()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -825,7 +894,7 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 
 %new
 - (void)rr_layoutRadialIcons {
-    if ([self rr_isDock]) return;
+    if ([self rr_isExcludedIconList]) return;
 
     NSArray *iconViews = objc_getAssociatedObject(self, kCachedIconViewsKey);
     if (!iconViews || iconViews.count == 0) {
@@ -854,29 +923,32 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
         scale = MAX(0.55, MIN(1.0, scale));
     }
 
+    // Update CALayer position & affineTransform directly with implicit actions disabled (eliminates UIKit layout lag)
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     for (NSUInteger i = 0; i < count; i++) {
         UIView *iconView = iconViews[i];
-        if (!iconView.superview) continue;
-
         CGFloat theta = baseAngle + (i * step) - M_PI_2;
 
         CGFloat x = centerX + radius * cos(theta);
         CGFloat y = centerY + radius * sin(theta);
 
-        iconView.center = CGPointMake(x, y);
+        CALayer *layer = iconView.layer;
+        layer.position = CGPointMake(x, y);
 
         CGFloat rotation = theta + M_PI_2;
         CGAffineTransform transform = CGAffineTransformMakeRotation(rotation);
         if (scale < 0.999) {
             transform = CGAffineTransformScale(transform, scale, scale);
         }
-        iconView.transform = transform;
+        layer.affineTransform = transform;
     }
+    [CATransaction commit];
 }
 
 %new
 - (void)rr_handlePan:(UIPanGestureRecognizer *)gesture {
-    if (!self.window || ![self rr_isPageVisible]) return;
+    if (![self rr_isPageVisible]) return;
 
     CGPoint center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
     CGPoint location = [gesture locationInView:self];
@@ -912,7 +984,7 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 
 %new
 - (void)rr_stepAnimation:(CADisplayLink *)link {
-    if (!self.window || ![self rr_isPageVisible]) {
+    if (![self rr_isPageVisible]) {
         [self rr_stopAllSpinning];
         return;
     }
@@ -950,19 +1022,22 @@ static const void *kIsUpdatingScrollKey = &kIsUpdatingScrollKey;
 
 - (void)layoutSubviews {
     %orig;
-    if ([objc_getAssociatedObject(self, kIsUpdatingScrollKey) boolValue]) return;
-    objc_setAssociatedObject(self, kIsUpdatingScrollKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (gScrollHookReentryGuard) return;
+    gScrollHookReentryGuard = YES;
 
-    Class listClass = objc_getClass("SBIconListView");
-    if (listClass) {
-        for (UIView *subview in [self.subviews copy]) {
-            if ([subview isKindOfClass:listClass]) {
-                [(SBIconListView *)subview rr_onVisibilityChanged];
+    for (UIView *subview in [self.subviews copy]) {
+        if ([subview isKindOfClass:objc_getClass("SBIconListView")]) {
+            SBIconListView *listView = (SBIconListView *)subview;
+            if ([listView rr_isExcludedIconList]) continue;
+            if ([listView rr_isPageVisible]) {
+                [listView rr_onPageBecameVisible];
+            } else {
+                [listView rr_onPageBecameHidden];
             }
         }
     }
 
-    objc_setAssociatedObject(self, kIsUpdatingScrollKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    gScrollHookReentryGuard = NO;
 }
 
 %end

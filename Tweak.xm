@@ -790,7 +790,7 @@ static void RRTriggerIconListLayout(SBIconListView *self) {
     if (![self rr_isPageVisible]) return;
 
     [self rr_setAutoSpinning:YES];
-    [self rr_setVelocity:0.10];
+    [self rr_setVelocity:1.50];
     [self rr_ensureDisplayLinkRunning];
 }
 

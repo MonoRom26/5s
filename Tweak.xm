@@ -775,7 +775,7 @@ static void RRTriggerIconListLayout(SBIconListView *self) {
 
     if (![self rr_isPageVisible]) return;
 
-    NSTimer *idleTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+    NSTimer *idleTimer = [NSTimer scheduledTimerWithTimeInterval:1.00
                                                           target:self
                                                         selector:@selector(rr_startAutoSpin)
                                                         userInfo:nil
@@ -790,7 +790,7 @@ static void RRTriggerIconListLayout(SBIconListView *self) {
     if (![self rr_isPageVisible]) return;
 
     [self rr_setAutoSpinning:YES];
-    [self rr_setVelocity:2.00];
+    [self rr_setVelocity:0.10];
     [self rr_ensureDisplayLinkRunning];
 }
 
